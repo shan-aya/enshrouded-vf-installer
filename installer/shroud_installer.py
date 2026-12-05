@@ -3,6 +3,7 @@ Interface française. Ne contient AUCUN fichier audio ni emm.exe : il utilise le
 (fichier principal = pages de journal + narration d'introduction ; complément optionnel = répliques des personnages) et l'outil emm.exe d'EML (GitHub).
 Il trouve le jeu (Steam), les archives et emm.exe, décompresse le mod dans <jeu>\\mods\\ShroudInFrench, applique le patch
 (emm.exe run -p) ou restaure l'original. Accède à GitHub pour récupérer la dernière version de emm.exe ; rien n’est modifié hors du dossier du jeu et du cache EML du profil utilisateur."""
+# safe-modify v17 — 2026-12-05 — build testé 27093864 ; signale un complément PNJ qui ne correspond pas au fichier principal et préfère le bon à la détection.
 # safe-modify v16 — 2026-11-22 — fenêtre ancrée en haut et adaptée à l'écran (agrandissement Windows 250 % : bas de l'application masqué).
 # safe-modify v15 — 2026-11-22 — l'intro est incluse dans l'archive principale (un seul dossier ShroudInFrench) ; l'ancien complément « ShroudInFrenchIntro » est retiré à la mise à jour.
 # safe-modify v9 — 2026-11-21 — téléchargement automatique vérifié de la dernière version officielle de emm.exe.
@@ -22,14 +23,14 @@ import filecmp, hashlib, json, os, re, shutil, subprocess, sys, threading, time,
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-VERSION = "2.4.1"
+VERSION = "2.4.2"
 APPID = "1203620"
 MOD_NAME = "ShroudInFrench"
 MOD_PREFIX = f"mods/{MOD_NAME}/"
 INTRO_MOD_NAME = "ShroudInFrenchIntro"
 INTRO_PREFIX = f"mods/{INTRO_MOD_NAME}/"      # ancien complément séparé : seulement pour le nettoyer
 INTRO_AUDIO = "intro_fr_damien_stereo.fqoa"   # narration de l'intro, incluse dans le fichier principal depuis la 2.3.0
-TESTED_BUILD = "26430625"   # build Steam testé (version interne du jeu : 1287369)
+TESTED_BUILD = "27093864"   # build Steam testé
 EML_URL = "https://github.com/Brabb3l/kfc-parser/releases"
 EML_LATEST_API = "https://api.github.com/repos/Brabb3l/kfc-parser/releases/latest"
 COFFEE_URL = "https://buymeacoffee.com/shan_aya"
@@ -139,6 +140,29 @@ def zip_kind(path):
     return None
 
 
+def pnj_mismatch(main, pnj):
+    """Nombre de répliques dont le fichier PNJ n'a pas la longueur attendue par le fichier principal (None si on ne peut pas comparer).
+    main : archive principale (.zip) ou dossier mods\\ShroudInFrench ; pnj : archive PNJ (.zip) ou ce même dossier. Un complément PNJ plus ancien en a plus de cent."""
+    try:
+        if os.path.isdir(main):
+            with open(os.path.join(main, "src", "mod.lua"), encoding="utf-8") as f: lua = f.read()
+        else:
+            with zipfile.ZipFile(main) as z: lua = z.read(MOD_PREFIX + "src/mod.lua").decode("utf-8", "replace")
+        table = {n: int(frames) for frames, n in re.findall(r'\{ \d+, (\d+), "(n[^"]+\.fqoa)" \}', lua)}
+        if os.path.isdir(pnj):
+            sizes = {f: os.path.getsize(os.path.join(pnj, f)) for f in os.listdir(pnj) if f in table}
+        else:
+            with zipfile.ZipFile(pnj) as z: sizes = {i.filename.replace("\\", "/").rsplit("/", 1)[-1]: i.file_size for i in z.infolist()}
+        seen = [f for f in table if f in sizes]
+        if not seen: return None
+        return sum(1 for f in seen if abs(sizes[f] // 8 * 20 - table[f]) > 19)      # 20 échantillons par tranche de 8 octets
+    except (OSError, KeyError, zipfile.BadZipFile): return None
+
+
+PNJ_TOLERANCE = 20      # au-delà : complément PNJ d'une autre version
+PNJ_WARNING = "⚠ Le complément PNJ ne correspond pas au fichier principal ({n} répliques différentes) : c'est probablement une ancienne version. Téléchargez le dernier fichier « PNJ » sur Nexus Mods et supprimez l'ancien .zip de « Téléchargements »."
+
+
 def find_archives(game=None):
     """Cherche dans Téléchargements, Bureau, dossier de l'installateur et du jeu les .zip de la VF (reconnus par leur contenu, pas par leur nom : Nexus renomme les fichiers)."""
     found = {"main": None, "pnj": None}; cands = []
@@ -148,10 +172,14 @@ def find_archives(game=None):
                 p = os.path.join(d, f)
                 if f.lower().endswith(".zip") and os.path.isfile(p) and 100 * 2**10 < os.path.getsize(p) < 3 * 2**30: cands.append(p)
         except OSError: pass
+    pnj_list = []
     for p in sorted(cands, key=os.path.getmtime, reverse=True)[:60]:     # les plus récents d'abord
-        if all(found.values()): break
         k = zip_kind(p)
-        if k and not found[k]: found[k] = p
+        if k == "pnj": pnj_list.append(p)
+        elif k and not found[k]: found[k] = p
+    if pnj_list:                                                         # le complément qui correspond au principal, sinon le plus récent
+        scores = [(pnj_mismatch(found["main"], p) if found["main"] else None, i, p) for i, p in enumerate(pnj_list)]
+        found["pnj"] = min(scores, key=lambda t: (t[0] if t[0] is not None else 10**9, t[1]))[2]
     return found
 
 
@@ -458,6 +486,9 @@ class App(tk.Tk):
         has_mod = os.path.isfile(os.path.join(self.mod_dir(game), "mod.json"))
         parts.append("principal ✔" if os.path.isfile(m) else ("principal : déjà dans le jeu ✔" if has_mod else "⚠ fichier principal manquant"))
         parts.append("PNJ ✔" if os.path.isfile(p) else "PNJ : absent (optionnel)")
+        ref_main = m if os.path.isfile(m) else self.mod_dir(game)
+        bad = pnj_mismatch(ref_main, p if os.path.isfile(p) else self.mod_dir(game))
+        if bad is not None and bad > PNJ_TOLERANCE: parts.append(f"⚠ complément PNJ d'une autre version ({bad} répliques) : téléchargez le dernier sur Nexus")
         if os.path.isdir(self.intro_mod_dir(game)): parts.append("ancien complément Intro détecté : il sera retiré à l'installation (l'intro est dans le fichier principal)")
         elif has_mod and not os.path.isfile(os.path.join(self.mod_dir(game), INTRO_AUDIO)): parts.append("⚠ intro absente : utilisez le fichier principal 2.3.0 ou plus récent")
         self.lbl_status.configure(text="  —  ".join(parts))
@@ -625,6 +656,8 @@ class App(tk.Tk):
         if old_mod_backup: shutil.rmtree(old_mod_backup, ignore_errors=True)
         if old_intro_backup: shutil.rmtree(old_intro_backup, ignore_errors=True)
         self.say(f"Installation terminée ({patch_count} modifications appliquées, autres mods EML conservés).")
+        bad = pnj_mismatch(mod_dst, mod_dst)
+        if bad is not None and bad > PNJ_TOLERANCE: self.say(PNJ_WARNING.format(n=bad))
         self.say("Dans le jeu : Options → onglet JEU → « Langue du doublage » → « Français (VF) ». (Bouton « Comment régler le jeu » pour le détail.)")
 
     # -- désinstallation
