@@ -3,6 +3,7 @@ Interface française. Ne contient AUCUN fichier audio ni emm.exe : il utilise le
 (fichier principal = pages de journal + narration d'introduction ; complément optionnel = répliques des personnages) et l'outil emm.exe d'EML (GitHub).
 Il trouve le jeu (Steam), les archives et emm.exe, décompresse le mod dans <jeu>\\mods\\ShroudInFrench, applique le patch
 (emm.exe run -p) ou restaure l'original. Accède à GitHub pour récupérer la dernière version de emm.exe ; rien n’est modifié hors du dossier du jeu et du cache EML du profil utilisateur."""
+# safe-modify v18 — 2026-12-05 — détection : le fichier principal de version la plus élevée est choisi (et non le zip le plus récent).
 # safe-modify v17 — 2026-12-05 — build testé 27093864 ; signale un complément PNJ qui ne correspond pas au fichier principal et préfère le bon à la détection.
 # safe-modify v16 — 2026-11-22 — fenêtre ancrée en haut et adaptée à l'écran (agrandissement Windows 250 % : bas de l'application masqué).
 # safe-modify v15 — 2026-11-22 — l'intro est incluse dans l'archive principale (un seul dossier ShroudInFrench) ; l'ancien complément « ShroudInFrenchIntro » est retiré à la mise à jour.
@@ -23,7 +24,7 @@ import filecmp, hashlib, json, os, re, shutil, subprocess, sys, threading, time,
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-VERSION = "2.4.2"
+VERSION = "2.4.3"
 APPID = "1203620"
 MOD_NAME = "ShroudInFrench"
 MOD_PREFIX = f"mods/{MOD_NAME}/"
@@ -163,6 +164,14 @@ PNJ_TOLERANCE = 20      # au-delà : complément PNJ d'une autre version
 PNJ_WARNING = "⚠ Le complément PNJ ne correspond pas au fichier principal ({n} répliques différentes) : c'est probablement une ancienne version. Téléchargez le dernier fichier « PNJ » sur Nexus Mods et supprimez l'ancien .zip de « Téléchargements »."
 
 
+def main_version(path):
+    """Version du fichier principal, lue dans son mod.json (le nom du .zip n'est pas fiable : Nexus le renomme). (0,) si illisible."""
+    try:
+        with zipfile.ZipFile(path) as z: v = str(json.loads(z.read(MOD_PREFIX + "mod.json").decode("utf-8-sig"))["version"])
+        return tuple(int(x) for x in re.findall(r"\d+", v)) or (0,)
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile): return (0,)
+
+
 def find_archives(game=None):
     """Cherche dans Téléchargements, Bureau, dossier de l'installateur et du jeu les .zip de la VF (reconnus par leur contenu, pas par leur nom : Nexus renomme les fichiers)."""
     found = {"main": None, "pnj": None}; cands = []
@@ -172,11 +181,12 @@ def find_archives(game=None):
                 p = os.path.join(d, f)
                 if f.lower().endswith(".zip") and os.path.isfile(p) and 100 * 2**10 < os.path.getsize(p) < 3 * 2**30: cands.append(p)
         except OSError: pass
-    pnj_list = []
+    pnj_list = []; main_list = []
     for p in sorted(cands, key=os.path.getmtime, reverse=True)[:60]:     # les plus récents d'abord
         k = zip_kind(p)
         if k == "pnj": pnj_list.append(p)
-        elif k and not found[k]: found[k] = p
+        elif k == "main": main_list.append(p)
+    if main_list: found["main"] = max(main_list, key=main_version)       # version la plus élevée ; à égalité, la première = la plus récente
     if pnj_list:                                                         # le complément qui correspond au principal, sinon le plus récent
         scores = [(pnj_mismatch(found["main"], p) if found["main"] else None, i, p) for i, p in enumerate(pnj_list)]
         found["pnj"] = min(scores, key=lambda t: (t[0] if t[0] is not None else 10**9, t[1]))[2]
